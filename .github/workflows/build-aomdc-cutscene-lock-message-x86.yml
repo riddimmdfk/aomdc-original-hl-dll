@@ -1,0 +1,247 @@
+name: Build AoMDC cutscene mouse lock (reliable message, x86)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout AoMDC crossplatform source
+        uses: actions/checkout@v4
+        with:
+          repository: FWGS/hlsdk-portable
+          ref: a1ce5cb7a1b1bdcc48c015b40e08ab364a6b27e7
+          path: hlsdk
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Set up MSVC x86 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Apply reliable cutscene lock and restore original knife behavior
+        shell: pwsh
+        working-directory: hlsdk
+        run: |
+          @'
+          from pathlib import Path
+          import re
+
+          ROOT = Path.cwd()
+
+          def replace_once(relpath, old, new):
+              path = ROOT / relpath
+              source = path.read_text(encoding="utf-8")
+              count = source.count(old)
+              if count != 1:
+                  raise SystemExit(f"PATCH ERROR: {relpath}: expected exactly one occurrence, found {count}: {old[:120]!r}")
+              path.write_text(source.replace(old, new, 1), encoding="utf-8", newline="\n")
+
+          # Server side: define and register a dedicated 1-byte user message.
+          replace_once(
+              "dlls/player.cpp",
+              "int gmsgStatusValue = 0;",
+              "int gmsgStatusValue = 0;\nint gmsgAOMDCCutsceneMouseLock = 0;",
+          )
+          replace_once(
+              "dlls/player.cpp",
+              'gmsgInitHUD = REG_USER_MSG( "InitHUD", 0 );\t\t// called every time a new player joins the server',
+              'gmsgInitHUD = REG_USER_MSG( "InitHUD", 0 );\t\t// called every time a new player joins the server\n\tgmsgAOMDCCutsceneMouseLock = REG_USER_MSG( "AOMDCCamLock", 1 );',
+          )
+
+          # Send explicit ON/OFF messages from trigger_camera only when Take Control is set.
+          replace_once(
+              "dlls/triggers.cpp",
+              '#include "locus.h" //LRC',
+              '#include "locus.h" //LRC\n\nextern int gmsgAOMDCCutsceneMouseLock;\n\nstatic void AOMDC_SendCutsceneMouseLock( CBasePlayer *pPlayer, int locked )\n{\n\tif( !pPlayer || !gmsgAOMDCCutsceneMouseLock )\n\t\treturn;\n\tMESSAGE_BEGIN( MSG_ONE, gmsgAOMDCCutsceneMouseLock, NULL, pPlayer->pev );\n\t\tWRITE_BYTE( locked ? 1 : 0 );\n\tMESSAGE_END();\n}',
+          )
+          replace_once(
+              "dlls/triggers.cpp",
+              'if( FBitSet( pev->spawnflags, SF_CAMERA_PLAYER_TAKECONTROL ) )\n\t\tpPlayer->EnableControl( FALSE );',
+              'if( FBitSet( pev->spawnflags, SF_CAMERA_PLAYER_TAKECONTROL ) )\n\t{\n\t\tAOMDC_SendCutsceneMouseLock( pPlayer, 1 );\n\t\tpPlayer->EnableControl( FALSE );\n\t}',
+          )
+          replace_once(
+              "dlls/triggers.cpp",
+              'if( m_hTarget == 0 || m_flReturnTime < gpGlobals->time )\n\t{\n\t\tif( m_hPlayer->IsAlive() )\n\t\t{\n\t\t\tCBasePlayer *pPlayer = (CBasePlayer *)((CBaseEntity *)m_hPlayer);',
+              'if( m_hTarget == 0 || m_flReturnTime < gpGlobals->time )\n\t{\n\t\tCBasePlayer *pPlayer = (CBasePlayer *)((CBaseEntity *)m_hPlayer);\n\t\tif( FBitSet( pev->spawnflags, SF_CAMERA_PLAYER_TAKECONTROL ) )\n\t\t\tAOMDC_SendCutsceneMouseLock( pPlayer, 0 );\n\t\tif( pPlayer->IsAlive() )\n\t\t{',
+          )
+
+          # Client side: maintain a dedicated state set by the user-message handler.
+          replace_once(
+              "cl_dll/input_mouse.h",
+              '\tvirtual void IN_SetVisibleMouse( bool visible ) = 0;\n};',
+              '\tvirtual void IN_SetVisibleMouse( bool visible ) = 0;\n\tvirtual void IN_SetCutsceneMouseLock( bool locked ) = 0;\n};',
+          )
+          replace_once(
+              "cl_dll/input_mouse.h",
+              '#include "in_defs.h"\n',
+              '#include "in_defs.h"\n\nextern bool g_bAOMDCCutsceneMouseLock;\nint AOMDC_CutsceneMouseLockMsg( const char *pszName, int iSize, void *pbuf );\n',
+          )
+          replace_once(
+              "cl_dll/input_mouse.h",
+              '\tvirtual void IN_SetVisibleMouse( bool visible ) {}\n\nprotected:',
+              '\tvirtual void IN_SetVisibleMouse( bool visible ) {}\n\tvirtual void IN_SetCutsceneMouseLock( bool locked );\n\nprotected:',
+          )
+          replace_once(
+              "cl_dll/input_mouse.h",
+              '\tvirtual void IN_SetVisibleMouse( bool visible );\n\nprotected:',
+              '\tvirtual void IN_SetVisibleMouse( bool visible );\n\tvirtual void IN_SetCutsceneMouseLock( bool locked );\n\nprotected:',
+          )
+
+          replace_once(
+              "cl_dll/input_mouse.cpp",
+              '#include "cl_util.h"',
+              '#include "cl_util.h"\n#include "parsemsg.h"',
+          )
+          replace_once(
+              "cl_dll/input_mouse.cpp",
+              'AbstractInput* currentInput = &fwgsInput;\n#endif',
+              'AbstractInput* currentInput = &fwgsInput;\n#endif\n\nbool g_bAOMDCCutsceneMouseLock = false;\n\nint AOMDC_CutsceneMouseLockMsg( const char *pszName, int iSize, void *pbuf )\n{\n\tif( !pbuf || iSize < 1 )\n\t\treturn 0;\n\tBEGIN_READ( pbuf, iSize );\n\tg_bAOMDCCutsceneMouseLock = ( READ_BYTE() != 0 );\n\tif( currentInput )\n\t\tcurrentInput->IN_SetCutsceneMouseLock( g_bAOMDCCutsceneMouseLock );\n\treturn 1;\n}',
+          )
+          replace_once(
+              "cl_dll/input_mouse.cpp",
+              'currentInput->IN_Init();',
+              'g_bAOMDCCutsceneMouseLock = false;\n\tcurrentInput->IN_SetCutsceneMouseLock( false );\n\tcurrentInput->IN_Init();',
+          )
+
+          # Hook message before HUD starts processing normal play messages.
+          replace_once(
+              "cl_dll/hud.cpp",
+              '#include "cl_util.h"',
+              '#include "cl_util.h"\n#include "input_mouse.h"',
+          )
+          replace_once(
+              "cl_dll/hud.cpp",
+              '\tHOOK_MESSAGE( InitHUD );',
+              '\tHOOK_MESSAGE( InitHUD );\n\tgEngfuncs.pfnHookUserMsg( "AOMDCCamLock", AOMDC_CutsceneMouseLockMsg );',
+          )
+
+          # GoldSource input: discard current and accumulated mouse deltas during lock.
+          replace_once(
+              "cl_dll/input_goldsource.cpp",
+              'void GoldSourceInput::IN_MouseMove ( float frametime, usercmd_t *cmd)\n{',
+              'void GoldSourceInput::IN_MouseMove ( float frametime, usercmd_t *cmd)\n{',
+          )
+          replace_once(
+              "cl_dll/input_goldsource.cpp",
+              'IN_GetMouseDelta( &mx, &my );',
+              'IN_GetMouseDelta( &mx, &my );\n\t\tif( g_bAOMDCCutsceneMouseLock )\n\t\t{\n\t\t\tmx = my = 0;\n\t\t\told_mouse_x = old_mouse_y = 0;\n\t\t}',
+          )
+          replace_once(
+              "cl_dll/input_goldsource.cpp",
+              'void GoldSourceInput::IN_Accumulate (void)\n{',
+              'void GoldSourceInput::IN_Accumulate (void)\n{\n\tif( g_bAOMDCCutsceneMouseLock )\n\t{\n\t\tmx_accum = my_accum = old_mouse_x = old_mouse_y = 0;\n\t\treturn;\n\t}',
+          )
+          # Reset filters and queued deltas on both ON and OFF transitions.
+          replace_once(
+              "cl_dll/input_goldsource.cpp",
+              'void GoldSourceInput::IN_ResetMouse( void )\n{',
+              'void GoldSourceInput::IN_SetCutsceneMouseLock( bool locked )\n{\n\tmx_accum = my_accum = old_mouse_x = old_mouse_y = 0;\n}\n\nvoid GoldSourceInput::IN_ResetMouse( void )\n{',
+          )
+
+          # Xash3D input: ignore queued look events and clear any pending yaw/pitch on state transition.
+          replace_once(
+              "cl_dll/input_xash3d.cpp",
+              'void FWGSInput::IN_ClientLookEvent( float relyaw, float relpitch )\n{\n\trel_yaw += relyaw;\n\trel_pitch += relpitch;\n}',
+              'void FWGSInput::IN_ClientLookEvent( float relyaw, float relpitch )\n{\n\tif( g_bAOMDCCutsceneMouseLock )\n\t\treturn;\n\trel_yaw += relyaw;\n\trel_pitch += relpitch;\n}\n\nvoid FWGSInput::IN_SetCutsceneMouseLock( bool locked )\n{\n\trel_yaw = rel_pitch = 0.0f;\n}',
+          )
+          replace_once(
+              "dlls/aomdc/knife.cpp",
+              'switch( (m_iSwing++) % 2 )\n\t\t{\n\t\tcase 0:\n\t\t\tSendWeaponAnim( KNIFE_SLASH1 ); break;\n\t\tcase 1:\n\t\t\tSendWeaponAnim( KNIFE_SLASH2 ); break;\n\t\t}',
+              'switch( (m_iSwing++) % 3 )\n\t\t{\n\t\tcase 0:\n\t\tcase 2:\n\t\t\tSendWeaponAnim( KNIFE_SLASH1 ); break;\n\t\tcase 1:\n\t\t\tSendWeaponAnim( KNIFE_SLASH2 ); break;\n\t\t}',
+          )
+          replace_once("dlls/aomdc/knife.cpp", '"weapons/knife_wall1.wav", 1, ATTN_NORM', '"weapons/knife_hit1.wav", 1, ATTN_NORM')
+          replace_once("dlls/aomdc/knife.cpp", '"weapons/knife_wall2.wav", 1, ATTN_NORM', '"weapons/knife_hit2.wav", 1, ATTN_NORM')
+          replace_once("dlls/aomdc/knife.cpp", '"weapons/knife_hit1.wav", fvolbar, ATTN_NORM', '"weapons/knife_wall1.wav", fvolbar, ATTN_NORM')
+          replace_once("dlls/aomdc/knife.cpp", '"weapons/knife_hit2.wav", fvolbar, ATTN_NORM', '"weapons/knife_wall2.wav", fvolbar, ATTN_NORM')
+
+          print("PATCH OK: dedicated user message + queued mouse delta reset + original knife behavior.")
+          '@ | Set-Content -Path "$env:RUNNER_TEMP\patch_aomdc.py" -Encoding utf8
+          python "$env:RUNNER_TEMP\patch_aomdc.py"
+
+      - name: Build 32-bit Windows DLLs
+        shell: pwsh
+        working-directory: hlsdk
+        run: |
+          cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -B build -S . -DCMAKE_INSTALL_PREFIX="$env:GITHUB_WORKSPACE\dist"
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+          cmake --build build --target all
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
+          cmake --build build --target install
+          if ($LASTEXITCODE -ne 0) { throw "CMake install failed" }
+
+      - name: Package AoMDC DLLs and checksums
+        shell: pwsh
+        run: |
+          $source = Join-Path $env:GITHUB_WORKSPACE "dist\AoMDC"
+          $package = Join-Path $env:GITHUB_WORKSPACE "package\AoMDC"
+          $server = Join-Path $source "dlls\hl.dll"
+          $client = Join-Path $source "cl_dlls\client.dll"
+          if (!(Test-Path $server)) { throw "Built server DLL not found: $server" }
+          if (!(Test-Path $client)) { throw "Built client DLL not found: $client" }
+          foreach ($dll in @($server, $client)) {
+            $bytes = [IO.File]::ReadAllBytes($dll)
+            if ($bytes.Length -lt 256 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw "Invalid PE file: $dll" }
+            $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+            if ($peOffset -lt 0 -or $peOffset + 6 -gt $bytes.Length) { throw "Invalid PE header: $dll" }
+            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            if ($machine -ne 0x14C) { throw "Expected 32-bit x86 DLL (0x14C), got $([String]::Format('0x{0:X4}', $machine)) in $dll" }
+          }
+          New-Item -ItemType Directory -Force -Path (Join-Path $package "dlls") | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $package "cl_dlls") | Out-Null
+          Copy-Item $server (Join-Path $package "dlls\hl.dll")
+          Copy-Item $client (Join-Path $package "cl_dlls\client.dll")
+          $readme = @'
+          AoMDC crossplatform v1.0.1 — reliable cutscene mouse lock + knife fixes (Windows x86)
+          =====================================================================================
+
+          Included:
+            AoMDC/dlls/hl.dll         — sends a dedicated cutscene mouse-lock user message from trigger_camera.
+            AoMDC/cl_dlls/client.dll  — receives that message and suppresses mouse look in GoldSource and Xash3D input.
+
+          Lock behavior:
+            Lock ON is sent when trigger_camera starts with Take Control enabled.
+            Lock OFF is sent when that camera sequence ends.
+            Both input backends discard pending mouse deltas on both transitions and while locked.
+            This does not depend on clientdata.iuser4 (already used by existing client prediction).
+            Raw Input is not disabled; it continues to work normally outside those camera sequences.
+
+          Knife behavior retained:
+            Entity/body impacts use knife_hit1/2.wav.
+            World/wall impacts use knife_wall1/2.wav.
+            Attack animation cadence is Slash 1 → Slash 2 → Slash 1.
+
+          Install:
+            Close the game. Back up the existing AoMDC/dlls/hl.dll and AoMDC/cl_dlls/client.dll.
+            Extract the AoMDC folder from this archive into the Half-Life installation folder.
+
+          Rollback:
+            Restore both backup DLLs.
+
+          Both files are 32-bit Windows DLLs. CI verifies successful compilation and PE machine type.
+          Runtime testing in the actual game is still required.
+          '@
+          Set-Content -Path (Join-Path $env:GITHUB_WORKSPACE "package\README_RU.txt") -Value $readme -Encoding utf8
+          $files = @(
+            (Get-FileHash (Join-Path $package "dlls\hl.dll") -Algorithm SHA256),
+            (Get-FileHash (Join-Path $package "cl_dlls\client.dll") -Algorithm SHA256)
+          )
+          $sumText = "$($files[0].Hash)  AoMDC/dlls/hl.dll`n$($files[1].Hash)  AoMDC/cl_dlls/client.dll`n"
+          Set-Content -Path (Join-Path $env:GITHUB_WORKSPACE "package\SHA256SUMS.txt") -Value $sumText -Encoding ascii
+
+      - name: Upload patched DLL package
+        uses: actions/upload-artifact@v4
+        with:
+          name: AoMDC-cutscene-mouse-lock-message-x86
+          path: package
+          if-no-files-found: error
+          retention-days: 7
