@@ -1,0 +1,26 @@
+name: Export original AoMDC DLL
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/export-original-dll.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Upload original DLL as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aomdc-original-hl-dll
+          path: hl.dll
+          if-no-files-found: error
+          retention-days: 1
