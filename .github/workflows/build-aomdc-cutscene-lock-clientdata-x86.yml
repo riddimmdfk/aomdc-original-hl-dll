@@ -1,0 +1,278 @@
+name: Build AoMDC cutscene lock via clientdata (x86)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build-aomdc-cutscene-lock-clientdata-x86.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout AoMDC source branch
+        uses: actions/checkout@v4
+        with:
+          repository: FWGS/hlsdk-portable
+          ref: aomdc
+          path: hlsdk
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Set up MSVC x86 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Apply clientdata cutscene lock and knife fixes
+        shell: pwsh
+        working-directory: hlsdk
+        run: |
+          @'
+          from pathlib import Path
+
+          ROOT = Path.cwd()
+
+          def replace_once(relpath, old, new):
+              path = ROOT / relpath
+              source = path.read_text(encoding="utf-8")
+              count = source.count(old)
+              if count != 1:
+                  raise SystemExit(
+                      f"PATCH ERROR: {relpath}: expected exactly one occurrence, "
+                      f"found {count}: {old[:140]!r}"
+                  )
+              path.write_text(source.replace(old, new, 1), encoding="utf-8", newline="\n")
+
+          # Reserve one bit in the player's otherwise-unused iuser4 field.
+          # The client-data extension below transmits it through the normal
+          # clientdata_t structure, without custom user messages.
+          replace_once(
+              "common/const.h",
+              "#define FL_SPECTATOR\t\t(1<<26)\t// This client is a spectator, don't run touch functions, etc.\n#define FL_CUSTOMENTITY",
+              "#define FL_SPECTATOR\t\t(1<<26)\t// This client is a spectator, don't run touch functions, etc.\n"
+              "#define AOMDC_CUTSCENE_MOUSELOCK (1<<0)\t// Marker bit in player pev->iuser4\n"
+              "#define FL_CUSTOMENTITY",
+          )
+
+          # Mark the player only when SET_VIEW actually switches to the camera.
+          replace_once(
+              "dlls/triggers.cpp",
+              "SET_VIEW( pActivator->edict(), pEntity->edict() );",
+              "SET_VIEW( pActivator->edict(), pEntity->edict() );\n"
+              "\t\t\tpPlayer->pev->iuser4 |= AOMDC_CUTSCENE_MOUSELOCK;",
+          )
+          replace_once(
+              "dlls/triggers.cpp",
+              "SET_VIEW( pActivator->edict(), edict() );",
+              "SET_VIEW( pActivator->edict(), edict() );\n"
+              "\t\t pPlayer->pev->iuser4 |= AOMDC_CUTSCENE_MOUSELOCK;",
+          )
+
+          # Clear the marker regardless of whether the player is alive when the
+          # trigger_camera returns control. Keep the original HUD/control logic.
+          replace_once(
+              "dlls/triggers.cpp",
+              "if( m_hTarget == 0 || m_flReturnTime < gpGlobals->time )\n"
+              "\t{\n"
+              "\t\tif( m_hPlayer->IsAlive() )\n"
+              "\t\t{\n"
+              "\t\t\tCBasePlayer *pPlayer = (CBasePlayer *)((CBaseEntity *)m_hPlayer);",
+              "if( m_hTarget == 0 || m_flReturnTime < gpGlobals->time )\n"
+              "\t{\n"
+              "\t\tCBasePlayer *pPlayer = (CBasePlayer *)((CBaseEntity *)m_hPlayer);\n"
+              "\t\tpPlayer->pev->iuser4 &= ~AOMDC_CUTSCENE_MOUSELOCK;\n"
+              "\t\tif( m_hPlayer->IsAlive() )\n"
+              "\t\t{",
+          )
+
+          # Send iuser4 to clientdata_t. The default game DLL only forwards
+          # iuser1/iuser2, so explicitly copy iuser4 for the local player.
+          replace_once(
+              "dlls/client.cpp",
+              "\telse\n"
+              "\t{\n"
+              "\t\tcd->iuser1\t\t= pev->iuser1;\n"
+              "\t\tcd->iuser2\t\t= pev->iuser2;\n"
+              "\t}\n"
+              "#if CLIENT_WEAPONS",
+              "\telse\n"
+              "\t{\n"
+              "\t\tcd->iuser1\t\t= pev->iuser1;\n"
+              "\t\tcd->iuser2\t\t= pev->iuser2;\n"
+              "\t}\n"
+              "\tcd->iuser4\t\t= ( pevOrg != NULL ) ? pevOrg->iuser4 : pev->iuser4;\n"
+              "#if CLIENT_WEAPONS",
+          )
+
+          # Client reads the authoritative lock bit from client_data_t::iuser4.
+          replace_once(
+              "cl_dll/input_mouse.h",
+              '#include "in_defs.h"\n',
+              '#include "in_defs.h"\n\nextern bool g_bAOMDCCutsceneMouseLock;\n',
+          )
+          replace_once(
+              "cl_dll/input_mouse.cpp",
+              "AbstractInput* currentInput = &fwgsInput;\n#endif",
+              "AbstractInput* currentInput = &fwgsInput;\n#endif\n\n"
+              "bool g_bAOMDCCutsceneMouseLock = false;",
+          )
+          replace_once(
+              "cl_dll/hud_update.cpp",
+              '#include "cl_util.h"\n',
+              '#include "cl_util.h"\n#include "const.h"\n#include "input_mouse.h"\n',
+          )
+          replace_once(
+              "cl_dll/hud_update.cpp",
+              "int CHud::UpdateClientData( client_data_t *cdata, float time )\n{\n",
+              "int CHud::UpdateClientData( client_data_t *cdata, float time )\n{\n"
+              "\tbool bCutsceneMouseLock = ( cdata->iuser4 & AOMDC_CUTSCENE_MOUSELOCK ) != 0;\n"
+              "\tif( bCutsceneMouseLock != g_bAOMDCCutsceneMouseLock )\n"
+              "\t{\n"
+              "\t\tg_bAOMDCCutsceneMouseLock = bCutsceneMouseLock;\n"
+              "\t\tgEngfuncs.Con_Printf( \"[AoMDC] Cutscene mouse lock: %s\\n\", bCutsceneMouseLock ? \"ON\" : \"OFF\" );\n"
+              "\t}\n",
+          )
+
+          # Xash/FWGS input path: block incoming relative look events and any
+          # deltas already queued before IN_Move runs.
+          replace_once(
+              "cl_dll/input_xash3d.cpp",
+              "void FWGSInput::IN_ClientLookEvent( float relyaw, float relpitch )\n{\n"
+              "\trel_yaw += relyaw;\n"
+              "\trel_pitch += relpitch;\n}",
+              "void FWGSInput::IN_ClientLookEvent( float relyaw, float relpitch )\n{\n"
+              "\tif( g_bAOMDCCutsceneMouseLock )\n"
+              "\t\treturn;\n"
+              "\trel_yaw += relyaw;\n"
+              "\trel_pitch += relpitch;\n}",
+          )
+          replace_once(
+              "cl_dll/input_xash3d.cpp",
+              "Vector viewangles;\n\tbool fLadder = false;\n\n\tif( gHUD.m_iIntermission )",
+              "Vector viewangles;\n\tbool fLadder = false;\n"
+              "\tif( g_bAOMDCCutsceneMouseLock )\n"
+              "\t\trel_yaw = rel_pitch = 0.0f;\n\n"
+              "\tif( gHUD.m_iIntermission )",
+          )
+
+          # GoldSource/legacy path: drain and discard mouse deltas (including
+          # Raw Input) before they can be converted into view-angle changes.
+          replace_once(
+              "cl_dll/input_goldsource.cpp",
+              "if( gHUD.m_iIntermission )\n"
+              "\t\treturn; // we can't move during intermission\n\n"
+              "\tif( CL_IsDead() )",
+              "if( gHUD.m_iIntermission )\n"
+              "\t\treturn; // we can't move during intermission\n\n"
+              "\tif( g_bAOMDCCutsceneMouseLock )\n"
+              "\t{\n"
+              "\t\tif( !iMouseInUse && !iVisibleMouse )\n"
+              "\t\t\tIN_GetMouseDelta( &mx, &my );\n"
+              "\t\tmouse_x = mouse_y = 0;\n"
+              "\t\told_mouse_x = old_mouse_y = mx_accum = my_accum = 0;\n"
+              "\t\treturn;\n"
+              "\t}\n\n"
+              "\tif( CL_IsDead() )",
+          )
+
+          # Preserve the previously verified knife behavior and animation cadence.
+          replace_once(
+              "dlls/aomdc/knife.cpp",
+              "switch( (m_iSwing++) % 2 )\n\t\t{\n"
+              "\t\tcase 0:\n\t\t\tSendWeaponAnim( KNIFE_SLASH1 ); break;\n"
+              "\t\tcase 1:\n\t\t\tSendWeaponAnim( KNIFE_SLASH2 ); break;\n\t\t}",
+              "switch( (m_iSwing++) % 3 )\n\t\t{\n"
+              "\t\tcase 0:\n\t\tcase 2:\n\t\t\tSendWeaponAnim( KNIFE_SLASH1 ); break;\n"
+              "\t\tcase 1:\n\t\t\tSendWeaponAnim( KNIFE_SLASH2 ); break;\n\t\t}",
+          )
+          replace_once("dlls/aomdc/knife.cpp", '"weapons/knife_wall1.wav", 1, ATTN_NORM', '"weapons/knife_hit1.wav", 1, ATTN_NORM')
+          replace_once("dlls/aomdc/knife.cpp", '"weapons/knife_wall2.wav", 1, ATTN_NORM', '"weapons/knife_hit2.wav", 1, ATTN_NORM')
+          replace_once("dlls/aomdc/knife.cpp", '"weapons/knife_hit1.wav", fvolbar, ATTN_NORM', '"weapons/knife_wall1.wav", fvolbar, ATTN_NORM')
+          replace_once("dlls/aomdc/knife.cpp", '"weapons/knife_hit2.wav", fvolbar, ATTN_NORM', '"weapons/knife_wall2.wav", fvolbar, ATTN_NORM')
+
+          print("PATCH OK: lock state is replicated through client_data_t::iuser4; knife hit mapping retained.")
+          '@ | Set-Content -Path "$env:RUNNER_TEMP\patch_aomdc.py" -Encoding utf8
+          python "$env:RUNNER_TEMP\patch_aomdc.py"
+
+      - name: Build 32-bit Windows DLLs
+        shell: pwsh
+        working-directory: hlsdk
+        run: |
+          cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -B build -S . -DCMAKE_INSTALL_PREFIX="$env:GITHUB_WORKSPACE\dist"
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+          cmake --build build --target all
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
+          cmake --build build --target install
+          if ($LASTEXITCODE -ne 0) { throw "CMake install failed" }
+
+      - name: Package DLLs and verify x86 PE architecture
+        shell: pwsh
+        run: |
+          $source = Join-Path $env:GITHUB_WORKSPACE "dist\AoMDC"
+          $package = Join-Path $env:GITHUB_WORKSPACE "package\AoMDC"
+          $server = Join-Path $source "dlls\hl.dll"
+          $client = Join-Path $source "cl_dlls\client.dll"
+          if (!(Test-Path $server)) { throw "Built server DLL not found: $server" }
+          if (!(Test-Path $client)) { throw "Built client DLL not found: $client" }
+          foreach ($dll in @($server, $client)) {
+            $bytes = [IO.File]::ReadAllBytes($dll)
+            if ($bytes.Length -lt 256 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw "Invalid PE file: $dll" }
+            $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+            if ($peOffset -lt 0 -or $peOffset + 6 -gt $bytes.Length) { throw "Invalid PE header: $dll" }
+            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            if ($machine -ne 0x14C) { throw "Expected x86 DLL (0x14C), got $([String]::Format('0x{0:X4}', $machine)) in $dll" }
+          }
+          New-Item -ItemType Directory -Force -Path (Join-Path $package "dlls") | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $package "cl_dlls") | Out-Null
+          Copy-Item $server (Join-Path $package "dlls\hl.dll")
+          Copy-Item $client (Join-Path $package "cl_dlls\client.dll")
+          $readme = @'
+          AoMDC crossplatform v1.0.1 — cutscene mouse lock + knife fix (Windows x86)
+          ========================================================================
+
+          Included:
+            AoMDC/dlls/hl.dll         — server DLL; sets a dedicated player flag while trigger_camera owns the view.
+            AoMDC/cl_dlls/client.dll  — client DLL; reads the flag from client_data_t::iuser4 and blocks mouse look.
+
+          Cutscene lock:
+            The lock does not use a custom user message.
+            The lock bit is sent in client_data_t::iuser4 through the regular player update.
+            Only mouse look is suppressed; keyboard movement behavior is unchanged.
+            The client console prints [AoMDC] Cutscene mouse lock: ON/OFF when state changes.
+
+          Knife:
+            Body/entity impacts: weapons/knife_hit1.wav and weapons/knife_hit2.wav.
+            World/wall impacts: weapons/knife_wall1.wav and weapons/knife_wall2.wav.
+            Slash animation cadence: Slash 1 → Slash 2 → Slash 1.
+
+          Install:
+            1. Close the game.
+            2. Back up the current AoMDC/dlls/hl.dll and AoMDC/cl_dlls/client.dll.
+            3. Extract this archive's AoMDC folder into the Half-Life installation directory.
+
+          Rollback:
+            Restore both DLL backups.
+
+          Both DLLs are Windows x86 (32-bit), verified as PE machine 0x014C.
+          This build still requires in-game testing of the affected cutscenes.
+          '@
+          Set-Content -Path (Join-Path $env:GITHUB_WORKSPACE "package\README_RU.txt") -Value $readme -Encoding utf8
+          $hashServer = (Get-FileHash (Join-Path $package "dlls\hl.dll") -Algorithm SHA256).Hash
+          $hashClient = (Get-FileHash (Join-Path $package "cl_dlls\client.dll") -Algorithm SHA256).Hash
+          [IO.File]::WriteAllLines((Join-Path $env:GITHUB_WORKSPACE "package\SHA256SUMS.txt"), @("$hashServer  AoMDC/dlls/hl.dll", "$hashClient  AoMDC/cl_dlls/client.dll"))
+
+      - name: Upload patched AoMDC DLL package
+        uses: actions/upload-artifact@v4
+        with:
+          name: AoMDC-cutscene-clientdata-x86
+          path: package
+          if-no-files-found: error
+          retention-days: 7
